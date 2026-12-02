@@ -1,3 +1,5 @@
+"""Report figures comparing model predictions and performance across CV folds."""
+
 import os
 
 import pandas as pd
@@ -5,9 +7,12 @@ import seaborn as sns
 
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
 
 from pandas.api.types import is_numeric_dtype
 
+from cccpm.constants import INCREMENTABLE_METRICS
 from cccpm.reporting.plots.figure_style import (
     COLOR_MAP,
     SQUARE,
@@ -16,6 +21,26 @@ from cccpm.reporting.plots.figure_style import (
 )
 
 MODEL_ORDER = ["covariates", "connectome", "full", "increment"]
+
+# Chance level (classification) / no-relationship (regression) reference, drawn as a dashed line.
+_REFERENCE_LINE = {
+    "pearson_score": 0.0,
+    "explained_variance_score": 0.0,
+    "accuracy": 0.5,
+    "balanced_accuracy": 0.5,
+    "roc_auc": 0.5,
+}
+
+_INCREMENTABLE_NAMES = {m.name for m in INCREMENTABLE_METRICS}
+
+
+def _shade(color, amount: float):
+    """Blend *color* toward white (amount > 0) or black (amount < 0)."""
+    r, g, b = mcolors.to_rgb(color)
+    if amount >= 0:
+        return (r + (1 - r) * amount, g + (1 - g) * amount, b + (1 - b) * amount)
+    amount = -amount
+    return (r * (1 - amount), g * (1 - amount), b * (1 - amount))
 
 
 def scatter_plot_main(
@@ -30,16 +55,12 @@ def scatter_plot_main(
     annotate_p: str | None = None,
     name: str = "hero_scatter",
 ) -> str:
-    """
-    Single square predicted-vs-observed panel for the summary section.
+    """Single square predicted-vs-observed panel for the summary section.
 
-    Regression: scatter + identity line + annotated effect size (and p).
-    Classification: predicted probability stripped by true class + 0.5 line.
-
-    If *annotate_value* is given it is shown verbatim (e.g. the cross-validated
-    mean r reported in the hero verdict, so the two agree); otherwise the pooled
-    correlation across all plotted points is computed and shown. The data area is
-    forced square (equal x/y) via ``set_box_aspect``.
+    Regression: scatter + identity line + annotated effect size. Classification: predicted-
+    probability distribution per true class (true label as colour, not axis, since it is
+    binary) + 0.5 decision line. If *annotate_value* is omitted, the pooled correlation
+    across plotted points is computed instead.
     """
     apply_nature_style()
 
@@ -51,14 +72,23 @@ def scatter_plot_main(
     fig, ax = plt.subplots(figsize=SQUARE)
 
     if task_type == "classification":
-        sns.stripplot(
-            data=sub, x="y_true", y="y_pred",
-            jitter=0.2, alpha=0.7, size=4, edgecolor="white", linewidth=0.3,
-            color=color, ax=ax,
+        classes = sorted(sub["y_true"].dropna().unique())
+        light, dark = _shade(color, 0.7), _shade(color, -0.25)
+        palette = {classes[0]: light, classes[-1]: dark} if len(classes) == 2 else None
+        sns.histplot(
+            data=sub, x="y_pred", hue="y_true", hue_order=classes or None,
+            palette=palette, element="step", stat="count", common_norm=False,
+            alpha=0.65, bins=12, binrange=(0, 1), linewidth=0.8, ax=ax,
         )
-        ax.axhline(y=0.5, color="gray", linewidth=0.5, linestyle="--")
-        ax.set_xlabel(f"true {y_name}")
-        ax.set_ylabel("predicted probability")
+        ax.axvline(x=0.5, color="gray", linewidth=0.5, linestyle="--")
+        ax.set_xlabel("predicted probability")
+        ax.set_ylabel("count")
+        ax.set_xlim(-0.02, 1.02)
+        if ax.get_legend() is not None:
+            sns.move_legend(
+                ax, "upper right", title=y_name,
+                fontsize=6, title_fontsize=6, frameon=False,
+            )
     else:
         sns.regplot(
             data=sub, x="y_true", y="y_pred",
@@ -66,7 +96,6 @@ def scatter_plot_main(
             line_kws={"color": color, "linewidth": 1.0},
             ax=ax,
         )
-        # Identity line (perfect prediction reference)
         lims = [
             min(sub["y_true"].min(), sub["y_pred"].min()),
             max(sub["y_true"].max(), sub["y_pred"].max()),
@@ -75,7 +104,6 @@ def scatter_plot_main(
         ax.set_xlabel(y_name)
         ax.set_ylabel(f"predicted {y_name}")
 
-    # Effect-size annotation (r, with p underneath when provided).
     if annotate_value is not None:
         eff = f"{annotate_label} = {annotate_value:.2f}"
     elif task_type != "classification":
@@ -89,7 +117,6 @@ def scatter_plot_main(
         ax.annotate(annotate_p, xy=(0.05, 0.84), xycoords="axes fraction",
                     fontsize=7, color=color)
 
-    # Force a square data area so x and y get equal space.
     ax.set_box_aspect(1)
     sns.despine(ax=ax)
     fig.tight_layout(pad=0.4)
@@ -97,6 +124,7 @@ def scatter_plot_main(
 
 
 def scatter_plot(df: pd.DataFrame, results_folder: str, y_name) -> str:
+    """Faceted predicted-vs-observed scatter for the connectome model, by network and model."""
     apply_nature_style()
 
     df = df[df['model'].isin(['connectome'])]
@@ -123,18 +151,13 @@ def scatter_plot(df: pd.DataFrame, results_folder: str, y_name) -> str:
 
 
 def scatter_plot_covariates_model(df: pd.DataFrame, results_folder: str, y_name) -> str:
-    """
-    Generate a single scatter plot with regression line for the 'covariates' model.
-    """
+    """Scatter plot with regression line for the 'covariates' model."""
     apply_nature_style()
 
     df = df[df["model"] == "covariates"]
 
-    # Create a figure with GridSpec
     fig = plt.figure(figsize=(6, 2))
     gs = gridspec.GridSpec(1, 3, figure=fig)
-
-    # Create one subplot in the center cell
     ax = fig.add_subplot(gs[0, 1])
 
     sns.regplot(
@@ -156,18 +179,13 @@ def scatter_plot_covariates_model(df: pd.DataFrame, results_folder: str, y_name)
 
 
 def histograms_network_strengths(df: pd.DataFrame, results_folder: str, y_name) -> str:
-    """
-    Create a 2x2 grid of histograms showing the distribution of network_strength
-    for the connectome model and two networks ('positive', 'negative').
-    """
+    """2x2 grid of network_strength histograms for the connectome model, by network."""
     apply_nature_style()
 
-    # Filter relevant data
     df = df[df["model"] == "connectome"]
     df = df[df["network"].isin(["positive", "negative"])]
 
     def histplot_colored(data, color=None, **kwargs):
-        # Override color based on 'network' value
         network = data["network"].iloc[0]
         color = {"positive": "#FF5768", "negative": "#6C88C4"}[network]
         sns.histplot(
@@ -176,11 +194,10 @@ def histograms_network_strengths(df: pd.DataFrame, results_folder: str, y_name) 
             bins=30,
             edgecolor="white",
             linewidth=0.3,
-            color=color,  # This now safely overrides the one passed by FacetGrid
+            color=color,  # overrides the color FacetGrid passes via kwargs
             **kwargs
         )
 
-    # Create 2x2 facet grid
     g = sns.FacetGrid(
         df,
         row="model",
@@ -199,19 +216,14 @@ def histograms_network_strengths(df: pd.DataFrame, results_folder: str, y_name) 
 
 
 def scatter_plot_network_strengths(df: pd.DataFrame, results_folder: str, y_name) -> str:
-    """
-    Create a 2x2 scatter plot of y_true vs network_strength
-    for the connectome model and two networks ('positive', 'negative').
-    """
+    """2x2 scatter plot of y_true vs network_strength for the connectome model, by network."""
     apply_nature_style()
 
-    # Define color mapping
     color_map = {
-        "positive": "#FF5768",  # red
-        "negative": "#6C88C4"   # blue
+        "positive": "#FF5768",
+        "negative": "#6C88C4",
     }
 
-    # Plotting function with custom color per network
     def regplot_colored(data, **kwargs):
         network = data["network"].iloc[0]
         color = color_map.get(network, "black")
@@ -224,7 +236,6 @@ def scatter_plot_network_strengths(df: pd.DataFrame, results_folder: str, y_name
             **kwargs
         )
 
-    # Create 2x2 facet grid: rows = model, cols = network
     g = sns.FacetGrid(
         df,
         row="model",
@@ -248,21 +259,11 @@ def boxplot_model_performance(
     models: list[str],
     filename_suffix: str = ""
 ) -> str:
-    """
-    Creates a horizontal boxplot comparing models across network types.
-
-    Parameters:
-        df: Input dataframe.
-        metric: Name of the column to be plotted on the x-axis.
-        results_folder: Output folder path.
-        models: List of model names to include (e.g. ['increment'] or others).
-        filename_suffix: Optional string to append to the output filename.
-    """
+    """Horizontal boxplot of *metric* by model (in *models* order), with network as hue."""
     apply_nature_style()
 
     df = df[df["model"].isin(models)]
 
-    # Adjust figure size based on model count
     height = 0.75 if len(models) == 1 else 2
     fig, ax = plt.subplots(figsize=(7, height))
 
@@ -288,7 +289,6 @@ def boxplot_model_performance(
     sns.despine(trim=True)
     ax.set_xlabel(metric.replace("_", " "))
     ax.set_ylabel("")
-    # Move legend outside the plot
     ax.legend(
         title="",
         loc="center left",
@@ -296,7 +296,6 @@ def boxplot_model_performance(
         frameon=False,
         handletextpad=0.5
     )
-    # Save plot
     suffix = f"_{filename_suffix}" if filename_suffix else ""
     fig.tight_layout(pad=0.2)
     return save_figure(fig, os.path.join(results_folder, f"boxplot_{metric}{suffix}"))
@@ -309,21 +308,11 @@ def boxplot_models(
     models: list[str],
     filename_suffix: str = ""
 ) -> str:
-    """
-    Creates a horizontal boxplot comparing models across network types.
-
-    Parameters:
-        df: Input dataframe.
-        metric: Name of the column to be plotted on the x-axis.
-        results_folder: Output folder path.
-        models: List of model names to include (e.g. ['increment'] or others).
-        filename_suffix: Optional string to append to the output filename.
-    """
+    """Vertical boxplot of *metric* by network; rows from *models* are pooled, not shown as separate boxes."""
     apply_nature_style()
 
     df = df[df["model"].isin(models)]
 
-    # Adjust figure size based on model count
     fig, ax = plt.subplots(figsize=(3, 2))
 
     sns.boxplot(
@@ -345,7 +334,6 @@ def boxplot_models(
     ax.set_xlabel("network")
     sns.despine(ax=ax)
 
-    # Save plot
     suffix = f"_{filename_suffix}" if filename_suffix else ""
     fig.tight_layout(pad=0.2)
     return save_figure(fig, os.path.join(results_folder, f"boxplot_{metric}{suffix}"))
@@ -357,57 +345,160 @@ def performance_grid(
     results_folder: str,
     models: list[str] | None = None,
 ) -> str:
-    """
-    One faceted small-multiples figure summarising model performance.
+    """Small-multiples figure: metrics as columns, models on the y-axis, network as hue.
 
-    Metrics are columns; models are on the y-axis; network is the hue. This
-    replaces the previous one-figure-per-metric stack with a single panel that
-    makes the model x network x metric comparison legible at a glance.
+    ``increment`` (full - covariates) gets its own x-axis per column, separate from the
+    other models: it is a difference and can run outside the metric's natural range
+    (e.g. -0.2 to 1 for balanced accuracy), so sharing an axis would hide one scale.
     """
     apply_nature_style()
 
     if models is None:
         models = [m for m in MODEL_ORDER if m in df["model"].unique()]
 
-    long = df.melt(
-        id_vars=[c for c in ["model", "network", "fold", "run"] if c in df.columns],
-        value_vars=[m for m in metrics if m in df.columns],
-        var_name="metric",
-        value_name="value",
-    )
-    long = long[long["model"].isin(models)]
-    long["metric"] = long["metric"].str.replace("_", " ")
+    has_increment = "increment" in models
+    main_models = [m for m in models if m != "increment"]
+    hue_order = ["positive", "negative", "both"]
+    n_cols = len(metrics)
 
-    g = sns.catplot(
-        data=long,
-        kind="box",
-        y="model", x="value", hue="network",
-        col="metric",
-        order=models,
-        hue_order=["positive", "negative", "both"],
-        palette=COLOR_MAP,
-        orient="h",
-        fliersize=1.5,
-        linewidth=0.5,
-        width=0.6,
-        height=2.6,
-        aspect=0.7,
-        sharex=False,
-        legend_out=True,
+    fig = plt.figure(figsize=(1.75 * n_cols + 0.6, 3.6 if has_increment else 2.4))
+    if has_increment:
+        gs = gridspec.GridSpec(
+            2, n_cols, figure=fig,
+            height_ratios=[max(len(main_models), 1), 1],
+            hspace=0.9,
+        )
+    else:
+        gs = gridspec.GridSpec(1, n_cols, figure=fig)
+
+    for col, metric in enumerate(metrics):
+        ax_main = fig.add_subplot(gs[0, col])
+        sns.boxplot(
+            data=df[df["model"].isin(main_models)],
+            y="model", x=metric, hue="network",
+            order=main_models,
+            hue_order=hue_order,
+            palette=COLOR_MAP,
+            orient="h",
+            fliersize=1.5,
+            linewidth=0.5,
+            width=0.6,
+            legend=False,
+            ax=ax_main,
+        )
+        ax_main.set_title(metric.replace("_", " "), fontsize=7)
+        ax_main.set_xlabel("")
+        ax_main.set_ylabel("")
+        if metric in _REFERENCE_LINE:
+            ax_main.axvline(
+                _REFERENCE_LINE[metric], color="black", linewidth=0.5,
+                linestyle="--", zorder=0,
+            )
+        if col > 0:
+            ax_main.set_yticklabels([])
+        sns.despine(ax=ax_main)
+
+        if has_increment:
+            ax_inc = fig.add_subplot(gs[1, col])
+            if metric in _INCREMENTABLE_NAMES:
+                sns.boxplot(
+                    data=df[df["model"] == "increment"],
+                    y="model", x=metric, hue="network",
+                    order=["increment"],
+                    hue_order=hue_order,
+                    palette=COLOR_MAP,
+                    orient="h",
+                    fliersize=1.5,
+                    linewidth=0.5,
+                    width=0.6,
+                    legend=False,
+                    ax=ax_inc,
+                )
+                ax_inc.axvline(0, color="black", linewidth=0.5, linestyle="--", zorder=0)
+            else:
+                ax_inc.set_xticks([])
+                ax_inc.set_yticks([0])
+                ax_inc.set_yticklabels(["increment"])
+                ax_inc.text(
+                    0.5, 0.5, "not defined", ha="center", va="center",
+                    fontsize=6, color="#888888", transform=ax_inc.transAxes,
+                )
+            ax_inc.set_xlabel("")
+            ax_inc.set_ylabel("")
+            if col > 0:
+                ax_inc.set_yticklabels([])
+            sns.despine(ax=ax_inc)
+
+    handles = [
+        mpatches.Patch(facecolor=COLOR_MAP[net], edgecolor="#404040", linewidth=0.5, label=net)
+        for net in hue_order
+    ]
+    fig.tight_layout(pad=0.3)
+    fig.legend(
+        handles=handles, labels=hue_order, title="",
+        loc="center left", bbox_to_anchor=(1.0, 0.5),
+        frameon=False, handletextpad=0.5,
     )
-    g.set_titles(col_template="{col_name}", size=7)
-    g.set_axis_labels("", "")
-    for ax in g.axes.flat:
+    fig.subplots_adjust(right=0.93)
+
+    return save_figure(fig, os.path.join(results_folder, "performance_grid"))
+
+
+def roc_curve_grid(
+    df_predictions: pd.DataFrame,
+    results_folder: str,
+    models: list[str] | None = None,
+) -> str:
+    """ROC curve per model (columns), one curve per network (colour), pooled across folds.
+
+    Pooled rather than per-fold since a single fold's held-out cases make a noisy curve;
+    this also shows the curve shape behind performance_grid's ROC-AUC boxplot, which two
+    models can share while trading sensitivity for specificity differently.
+    """
+    from sklearn.metrics import auc, roc_curve
+
+    apply_nature_style()
+
+    if models is None:
+        models = [m for m in MODEL_ORDER if m != "increment" and m in df_predictions["model"].unique()]
+    hue_order = ["positive", "negative", "both"]
+    n_cols = max(len(models), 1)
+
+    fig, axes = plt.subplots(1, n_cols, figsize=(1.9 * n_cols + 0.4, 2.3), sharex=True, sharey=True)
+    axes = [axes] if n_cols == 1 else list(axes)
+
+    for ax, model in zip(axes, models):
+        # covariates model ignores the connectome -> identical across networks, one curve
+        networks = ["both"] if model == "covariates" else hue_order
+        for network in networks:
+            sub = df_predictions[
+                (df_predictions["model"] == model) & (df_predictions["network"] == network)
+            ]
+            if sub.empty or sub["y_true"].nunique() < 2:
+                continue
+            fpr, tpr, _ = roc_curve(sub["y_true"], sub["y_pred"])
+            roc_auc = auc(fpr, tpr)
+            ax.plot(
+                fpr, tpr, color=COLOR_MAP[network], linewidth=1.1,
+                label=f"{network} ({roc_auc:.2f})",
+            )
+        ax.plot([0, 1], [0, 1], color="gray", linewidth=0.5, linestyle="--", zorder=0)
+        ax.set_title(model, fontsize=7)
+        ax.set_xlabel("false positive rate")
+        ax.set_box_aspect(1)
+        ax.legend(
+            fontsize=5, frameon=False, loc="lower right",
+            handlelength=1.2, labelspacing=0.25, borderaxespad=0.2,
+        )
         sns.despine(ax=ax)
-    g.fig.tight_layout(pad=0.3)
 
-    return save_figure(g.fig, os.path.join(results_folder, "performance_grid"))
+    axes[0].set_ylabel("true positive rate")
+    fig.tight_layout(pad=0.4)
+    return save_figure(fig, os.path.join(results_folder, "roc_curves"))
 
 
 def classification_scatter_plot(df: pd.DataFrame, results_folder: str, y_name) -> str:
-    """
-    Generate a strip/swarm plot of predicted probabilities by true class for classification.
-    """
+    """Strip plot of predicted probability by true class, for the connectome model."""
     apply_nature_style()
 
     df = df[df['model'].isin(['connectome'])]
@@ -437,10 +528,19 @@ def classification_scatter_plot(df: pd.DataFrame, results_folder: str, y_name) -
 
 
 def pairplot_flexible(df: pd.DataFrame, output_path: str) -> str:
+    """Pairplot where each cell picks scatter / histogram-by-group / crosstab by variable type.
+
+    A numeric column with only 2 distinct values is treated as categorical (matching
+    ``validation.detect_task_type``), since scattering a binary axis gives two
+    unreadable overlapping strips.
+    """
     sns.set_theme(style="white")
     variables = df.columns
     n = len(variables)
     fig, axes = plt.subplots(n, n, figsize=(2.5 * n, 2.5 * n))
+
+    def is_continuous(series: pd.Series) -> bool:
+        return is_numeric_dtype(series) and series.dropna().nunique() > 2
 
     for i, row_var in enumerate(variables):
         for j, col_var in enumerate(variables):
@@ -451,8 +551,8 @@ def pairplot_flexible(df: pd.DataFrame, output_path: str) -> str:
             x = df[col_var]
             y = df[row_var]
 
-            is_x_cont = is_numeric_dtype(x)
-            is_y_cont = is_numeric_dtype(y)
+            is_x_cont = is_continuous(x)
+            is_y_cont = is_continuous(y)
 
             if i == j:
                 if is_x_cont:
@@ -463,13 +563,12 @@ def pairplot_flexible(df: pd.DataFrame, output_path: str) -> str:
                     sns.barplot(
                         x=counts.index.astype(str),
                         y=counts.values,
-                        hue=counts.index.astype(str),  # ← now we have a hue
+                        hue=counts.index.astype(str),
                         palette="pastel",
                         legend=False,
                         ax=ax
                     )
 
-                    # rotate labels (you can also use tick_params as shown earlier)
                     ax.set_xticks(range(len(counts)))
                     ax.set_xticklabels(counts.index.astype(str), rotation=45, ha="right")
                 ax.set_title(row_var, fontsize=9)
@@ -493,8 +592,7 @@ def pairplot_flexible(df: pd.DataFrame, output_path: str) -> str:
             ax.tick_params(axis='both', labelsize=6)
             sns.despine(ax=ax)
 
-    # Reduce label collisions: only show tick labels on the outer edge
-    # (bottom row for x, left column for y), like a conventional pairplot.
+    # only show tick labels on the outer edge, like a conventional pairplot
     for i in range(n):
         for j in range(n):
             ax = axes[i, j]
